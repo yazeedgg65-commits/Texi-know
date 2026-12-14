@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>تطبيق التاكسي الفوري</title>
+  <!-- مكتبة خرائط Leaflet المجانية -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #121212; color: #fff; display: flex; justify-content: center; align-items: center; min-height: 100vh; padding: 15px; }
+    .card { background: #1e1e1e; padding: 25px; border-radius: 16px; width: 100%; max-width: 450px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); text-align: center; }
+    h2 { margin-top: 0; color: #facc15; }
+    input { width: 100%; padding: 12px; margin: 10px 0 20px; border-radius: 10px; border: 1px solid #333; background: #2a2a2a; color: #fff; font-size: 16px; }
+    .btn { width: 100%; padding: 15px; border: none; border-radius: 12px; font-size: 18px; font-weight: bold; cursor: pointer; margin-bottom: 10px; transition: 0.2s; }
+    .btn-passenger { background: #facc15; color: #000; }
+    .btn-passenger:hover { background: #eab308; }
+    .btn-driver { background: #3b82f6; color: #fff; }
+    .btn-driver:hover { background: #2563eb; }
+    .btn-call { background: #ef4444; color: #fff; font-size: 22px; padding: 25px; border-radius: 20px; box-shadow: 0 0 20px rgba(239, 68, 68, 0.4); }
+    .btn-call:disabled { background: #555; box-shadow: none; cursor: not-allowed; }
+    .hidden { display: none; }
+    #map { height: 280px; width: 100%; border-radius: 12px; margin-top: 15px; border: 2px solid #facc15; }
+    .status-box { background: #2a2a2a; padding: 15px; border-radius: 10px; margin-top: 15px; line-height: 1.6; }
+    .alert-ride { border: 2px solid #22c55e; background: #14532d; }
+  </style>
+</head>
+<body>
+
+  <!-- 1. واجهة التسجيل واختيار الدور -->
+  <div id="login-screen" class="card">
+    <h2>🚖 مشوارك السريع</h2>
+    <p>اكتب اسمك واختر دورك للدخول</p>
+    <input type="text" id="username" placeholder="اسمك هنا..." required />
+    <button class="btn btn-passenger" onclick="enterApp('passenger')">🧍‍♂️ أنا راكب (أبغى تاكسي)</button>
+    <button class="btn btn-driver" onclick="enterApp('driver')">🚕 أنا تاكسي (سائق)</button>
+  </div>
+
+  <!-- 2. واجهة الراكب -->
+  <div id="passenger-screen" class="card hidden">
+    <h2>أهلاً <span id="p-name"></span> 👋</h2>
+    <p>اضغط الزر بالأسفل وسيتم إرسال موقعك تلقائياً لأقرب تاكسي</p>
+    <button id="call-btn" class="btn btn-call" onclick="callTaxi()">🚨 تعال يا تاكسي!</button>
+    <div id="passenger-status" class="status-box hidden"></div>
+  </div>
+
+  <!-- 3. واجهة التاكسي (السائق) -->
+  <div id="driver-screen" class="card hidden">
+    <h2>🚕 لوحة السائق (<span id="d-name"></span>)</h2>
+    <div id="waiting-msg" class="status-box">
+      ⏳ بانتظار طلبات الركاب... (سيظهر موقع الراكب تلقائياً هنا)
+    </div>
+
+    <div id="ride-alert" class="status-box alert-ride hidden">
+      <h3 style="margin:0 0 10px; color:#4ade80;">🔔 طلب تاكسي جديد!</h3>
+      <p style="margin:5px 0;"><strong>الراكب:</strong> <span id="req-name"></span></p>
+      <p style="margin:5px 0; font-size: 13px;"><strong>الإحداثيات:</strong> <span id="req-coords"></span></p>
+      <div id="map"></div>
+      <a id="gmaps-link" href="#" target="_blank" style="display:block; margin-top:10px; color:#facc15; font-weight:bold;">📍 افتح المسار في خرائط قوقل</a>
+      <button id="accept-btn" class="btn btn-passenger" style="margin-top:15px;" onclick="acceptCurrentRide()">✅ قبول والانطلاق للراكب</button>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const socket = io();
+    let currentUser = { name: '', role: '' };
+    let currentPassengerId = null;
+    let map = null;
+    let marker = null;
+
+    // تسجيل الدخول وتحديد الواجهة
+    function enterApp(role) {
+      const nameInput = document.getElementById('username').value.trim();
+      if (!nameInput) return alert('الرجاء كتابة اسمك أولاً!');
+
+      currentUser = { name: nameInput, role: role };
+      socket.emit('registerRole', currentUser);
+
+      document.getElementById('login-screen').classList.add('hidden');
+
+      if (role === 'passenger') {
+        document.getElementById('p-name').innerText = nameInput;
+        document.getElementById('passenger-screen').classList.remove('hidden');
+      } else {
+        document.getElementById('d-name').innerText = nameInput;
+        document.getElementById('driver-screen').classList.remove('hidden');
+      }
+    }
+
+    // إرسال الطلب وتحديد الموقع تلقائياً (للراكب)
+    function callTaxi() {
+      const btn = document.getElementById('call-btn');
+      const statusBox = document.getElementById('passenger-status');
+
+      if (!navigator.geolocation) {
+        return alert('متصفحك لا يدعم تحديد الموقع الجغرافي.');
+      }
+
+      btn.disabled = true;
+      btn.innerText = '📡 جاري تحديد موقعك...';
+      statusBox.classList.remove('hidden');
+      statusBox.innerText = 'يتم الآن التقاط إحداثيات GPS الخاصة بك...';
+
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          const location = {
+            lat: position.coords.latitude,
+            lng: position.coords.longitude
+          };
+
+          socket.emit('requestTaxi', {
+            name: currentUser.name,
+            location: location
+          });
+
+          btn.innerText = '✅ تم إرسال الطلب!';
+          statusBox.innerHTML = `📍 تم إرسال موقعك بنجاح.<br>⏳ بانتظار قبول السائق...`;
+        },
+        (error) => {
+          btn.disabled = false;
+          btn.innerText = '🚨 تعال يا تاكسي!';
+          statusBox.innerText = '❌ تعذر تحديد الموقع. تأكد من تفعيل صلاحية الموقع (GPS) في المتصفح.';
+        },
+        { enableHighAccuracy: true }
+      );
+    }
+
+    // استلام إشعار قبول السائق (للراكب)
+    socket.on('rideAccepted', (data) => {
+      const statusBox = document.getElementById('passenger-status');
+      statusBox.style.border = '2px solid #22c55e';
+      statusBox.innerHTML = `🎉 <strong>الكابتن (${data.driverName})</strong> قبل طلبك وهو في الطريق إليك الآن!`;
+    });
+
+    // استلام طلب الراكب وعرض موقعه تلقائياً على الخريطة (للسائق)
+    socket.on('incomingRide', (data) => {
+      currentPassengerId = data.passengerId;
+      document.getElementById('waiting-msg').classList.add('hidden');
+      document.getElementById('ride-alert').classList.remove('hidden');
+
+      document.getElementById('req-name').innerText = data.name;
+      document.getElementById('req-coords').innerText = `${data.location.lat.toFixed(5)}, ${data.location.lng.toFixed(5)}`;
+      document.getElementById('gmaps-link').href = `https://www.google.com/maps?q=${data.location.lat},${data.location.lng}`;
+
+      // تهيئة أو تحديث الخريطة بموقع الراكب تلقائياً
+      setTimeout(() => {
+        if (!map) {
+          map = L.map('map').setView([data.location.lat, data.location.lng], 16);
+          L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '© OpenStreetMap'
+          }).addTo(map);
+          marker = L.marker([data.location.lat, data.location.lng]).addTo(map)
+            .bindPopup(`موقع الراكب: ${data.name}`).openPopup();
+        } else {
+          map.setView([data.location.lat, data.location.lng], 16);
+          marker.setLatLng([data.location.lat, data.location.lng])
+            .setPopupContent(`موقع الراكب: ${data.name}`).openPopup();
+        }
+        map.invalidateSize();
+      }, 200);
+    });
+
+    // قبول السائق للرحلة
+    function acceptCurrentRide() {
+      if (!currentPassengerId) return;
+      socket.emit('acceptRide', { passengerId: currentPassengerId });
+      const acceptBtn = document.getElementById('accept-btn');
+      acceptBtn.disabled = true;
+      acceptBtn.innerText = '🚕 تم القبول! توجه لموقع الراكب';
+    }
+  </script>
+</body>
+</html>
